@@ -1,0 +1,193 @@
+import requests
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+# ── Protobuf helpers ──────────────────────────────────────────────────────────
+
+def encode_varint(value):
+    result = []
+    while True:
+        bits = value & 0x7F
+        value >>= 7
+        if value:
+            result.append(bits | 0x80)
+        else:
+            result.append(bits)
+            break
+    return bytes(result)
+
+def decode_varint(data, pos):
+    result = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]; pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+def zigzag_decode(n):
+    return (n >> 1) ^ -(n & 1)
+
+def encode_field(field_num, wire_type, value):
+    tag = encode_varint((field_num << 3) | wire_type)
+    if wire_type == 0:                          # varint
+        return tag + encode_varint(value)
+    elif wire_type == 2:                        # length-delimited (string / bytes / submessage)
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        return tag + encode_varint(len(value)) + value
+    raise ValueError(f"Unsupported wire type: {wire_type}")
+
+
+# ── Request builder ───────────────────────────────────────────────────────────
+
+def build_request_payload(bssid):
+    # WifiDevice { string bssid = 1; }
+    device_msg = encode_field(1, 2, bssid)
+
+    # WifiList { repeated WifiDevice wifis = 1; sint32 noise = 2; sint32 unknown = 3; }
+    # unknown = 0  →  Apple returns ~400 nearby BSSIDs
+    # unknown = 1  →  Apple returns only the queried BSSID
+    wifi_list = encode_field(1, 2, device_msg)
+    wifi_list += encode_field(2, 0, 0)
+    wifi_list += encode_field(3, 0, 0)
+
+    header = (
+        b"\x00\x01\x00\x05" + b"en_US"
+        + b"\x00\x13" + b"com.apple.locationd"
+        + b"\x00\x0a" + b"8.1.12B411"
+        + b"\x00\x00\x00\x01\x00\x00\x00"
+    )
+
+    return header + bytes([len(wifi_list)]) + wifi_list
+
+
+# ── Response parser ───────────────────────────────────────────────────────────
+
+def parse_wifi_device(data):
+    """Parse one WifiDevice message. Returns dict or None."""
+    device = {}
+    pos = 0
+    while pos < len(data):
+        try:
+            tag, pos = decode_varint(data, pos)
+        except Exception:
+            break
+        field_num = tag >> 3
+        wire_type = tag & 0x7
+
+        if wire_type == 0:                      # varint
+            val, pos = decode_varint(data, pos)
+            if field_num == 2:                  # latitude (sint64, zigzag)
+                device["latitude"] = round(zigzag_decode(val) / 1e8, 8)
+            elif field_num == 3:                # longitude (sint64, zigzag)
+                device["longitude"] = round(zigzag_decode(val) / 1e8, 8)
+        elif wire_type == 2:                    # length-delimited
+            length, pos = decode_varint(data, pos)
+            val = data[pos: pos + length]; pos += length
+            if field_num == 1:                  # bssid string
+                device["bssid"] = val.decode("utf-8", errors="replace")
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 5:
+            pos += 4
+        else:
+            break
+    return device or None
+
+def parse_response(raw, target_bssid):
+    """Parse Apple wloc binary response. Returns list of WifiDevice dicts."""
+    # The response carries a fixed header before the protobuf payload.
+    # iSniff-GPS skips 10 bytes; if parsing fails we try a few offsets.
+    results = []
+
+    for skip in (10, 12, 8):
+        pos = skip
+        results = []
+        try:
+            while pos < len(raw):
+                tag, pos = decode_varint(raw, pos)
+                field_num = tag >> 3
+                wire_type = tag & 0x7
+
+                if wire_type == 2:
+                    length, pos = decode_varint(raw, pos)
+                    msg = raw[pos: pos + length]; pos += length
+                    if field_num == 1:
+                        device = parse_wifi_device(msg)
+                        if device:
+                            results.append(device)
+                elif wire_type == 0:
+                    _, pos = decode_varint(raw, pos)
+                elif wire_type == 1:
+                    pos += 8
+                elif wire_type == 5:
+                    pos += 4
+                else:
+                    break
+        except Exception:
+            pass
+
+        if results:
+            break   # found valid data, stop trying offsets
+
+    return results
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main(input):
+    bssid = input.get("bssid", "").strip().upper().replace("-", ":").replace(".", ":")
+
+    if not bssid:
+        return {"error": "No BSSID provided"}
+
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "*/*",
+        "Accept-Charset": "utf-8",
+        "Accept-Encoding": "gzip, deflate",
+        "Accept-Language": "en-us",
+        "User-Agent": "locationd/1753.17 CFNetwork/711.1.12 Darwin/14.0.0",
+    }
+
+    try:
+        payload = build_request_payload(bssid)
+        response = requests.post(
+            "https://gs-loc.apple.com/clls/wloc",
+            headers=headers,
+            data=payload,
+            verify=False,
+            timeout=10,
+        )
+        response.raise_for_status()
+    except requests.RequestException as e:
+        return {"error": f"Request failed: {e}", "bssid": bssid}
+
+    devices = parse_response(response.content, bssid)
+
+    # Try to find the exact queried BSSID in the results
+    match = next(
+        (d for d in devices if d.get("bssid", "").upper() == bssid),
+        None
+    )
+
+    if match:
+        return {
+            "module": "apple",
+            "bssid": match["bssid"],
+            "latitude": match.get("latitude"),
+            "longitude": match.get("longitude"),
+            "nearby_bssids_returned": len(devices),
+        }
+
+    return {
+        "module": "apple",
+        "bssid": bssid,
+        "error": "BSSID not found in Apple database",
+        "nearby_bssids_returned": len(devices),
+    }
