@@ -1,0 +1,189 @@
+"""
+geowifi – Apple WiFi geolocation lookup
+Adapted for the Tines "Run Script" action.
+
+Expected input (from Tines event):
+    input["bssid"]  – e.g. "C8:3A:35:CC:5E:45"
+
+Output written to `output` dict (picked up by Tines automatically):
+    {
+        "bssid":     "<queried bssid>",
+        "latitude":  33.57198715,       # float, or null on failure
+        "longitude": -117.833333,       # float, or null on failure
+        "error":     null               # string on failure, otherwise null
+    }
+"""
+
+import re
+import struct
+import requests
+
+# ---------------------------------------------------------------------------
+# Minimal protobuf binary parser (no google-protobuf dependency)
+# Handles wire types 0 (varint), 1 (64-bit), 2 (length-delimited), 5 (32-bit)
+# ---------------------------------------------------------------------------
+
+def _read_varint(data: bytes, pos: int):
+    result, shift = 0, 0
+    while pos < len(data):
+        byte = data[pos]; pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+    raise ValueError("Truncated varint")
+
+def _parse_message(data: bytes, pos: int = 0, end: int = None):
+    """Return {field_number: [value, ...]} for one protobuf message."""
+    if end is None:
+        end = len(data)
+    fields = {}
+    while pos < end:
+        tag, pos = _read_varint(data, pos)
+        field, wire = tag >> 3, tag & 0x07
+        if wire == 0:                          # varint
+            val, pos = _read_varint(data, pos)
+        elif wire == 1:                        # 64-bit fixed
+            val = data[pos:pos+8]; pos += 8
+        elif wire == 2:                        # length-delimited
+            n, pos = _read_varint(data, pos)
+            val = data[pos:pos+n]; pos += n
+        elif wire == 5:                        # 32-bit fixed
+            val = data[pos:pos+4]; pos += 4
+        else:
+            break                              # unknown wire type – stop
+        fields.setdefault(field, []).append(val)
+    return fields
+
+def _to_int64(v: int) -> int:
+    """Reinterpret an unsigned 64-bit varint as a signed int64."""
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+# ---------------------------------------------------------------------------
+# Apple location API
+# Proto layout (from BSSIDApple_pb2 / IPvSeeYou variant):
+#   BSSIDResp  { unk1(1), wifi(2)[WifiGeo], unk2(3), unk3(4), APIName(5) }
+#   WifiGeo    { bssid(1), location(2)[Location] }
+#   Location   { lat(1):int64, lon(2):int64, unk1(3) }
+#   lat/lon are integer degrees * 1e8
+# ---------------------------------------------------------------------------
+
+def _build_request_body(bssid: str) -> bytes:
+    """Construct the Apple wloc POST body for a single BSSID query."""
+    # Protobuf-encode the BSSID string into a WifiGeo message manually.
+    # field 1 (bssid), wire type 2 (length-delimited)
+    bssid_bytes = bssid.encode()
+    wifi_geo  = b'\x0a' + bytes([len(bssid_bytes)]) + bssid_bytes
+    # Wrap in BSSIDResp: field 2 (wifi), wire type 2
+    bssid_resp = b'\x12' + bytes([len(wifi_geo)]) + wifi_geo
+
+    header = (
+        b'\x00\x01'
+        b'\x00\x05' + b'en_US'
+        b'\x00\x13' + b'com.apple.locationd'
+        b'\x00\x0a' + b'8.1.12B411'
+        b'\x00\x00\x00\x01\x00\x00\x00'
+    )
+    return header + bytes([len(bssid_resp)]) + bssid_resp
+
+
+def _parse_response(content: bytes):
+    """
+    Parse Apple's binary response (skip 10-byte header) and return
+    (latitude_float, longitude_float) or raise ValueError on failure.
+    """
+    body = content[10:]
+    resp = _parse_message(body)
+
+    # field 2 in BSSIDResp = repeated WifiGeo
+    for wifi_bytes in resp.get(2, []):
+        if not isinstance(wifi_bytes, bytes):
+            continue
+        wifi = _parse_message(wifi_bytes)
+
+        # field 2 in WifiGeo = Location submessage
+        for loc_bytes in wifi.get(2, []):
+            if not isinstance(loc_bytes, bytes):
+                continue
+            loc = _parse_message(loc_bytes)
+
+            lat_raw = loc.get(1, [None])[0]
+            lon_raw = loc.get(2, [None])[0]
+
+            if lat_raw is None or lon_raw is None:
+                continue
+
+            lat = _to_int64(lat_raw)
+            lon = _to_int64(lon_raw)
+
+            # Apple sentinel for "not found" is ±180 * 1e8
+            if abs(lat) == 18_000_000_000 or abs(lon) == 18_000_000_000:
+                raise ValueError("Apple returned no-data sentinel (lat/lon = ±180)")
+
+            return round(lat * 1e-8, 8), round(lon * 1e-8, 8)
+
+    raise ValueError("No valid location found in Apple response")
+
+
+def lookup_apple(bssid: str, verify_ssl: bool = True):
+    """
+    Query Apple's gs-loc.apple.com for the geolocation of `bssid`.
+
+    Returns a dict with keys: bssid, latitude, longitude, error.
+    """
+    result = {"bssid": bssid, "latitude": None, "longitude": None, "error": None}
+
+    # Basic BSSID validation
+    if not re.match(r'^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$', bssid):
+        result["error"] = f"Invalid BSSID format: {bssid}"
+        return result
+
+    headers = {
+        "Content-Type":   "application/x-www-form-urlencoded",
+        "Accept":         "*/*",
+        "Accept-Charset": "utf-8",
+        "Accept-Encoding":"gzip, deflate",
+        "Accept-Language":"en-us",
+        "User-Agent":     "locationd/1753.17 CFNetwork/711.1.12 Darwin/14.0.0",
+    }
+
+    try:
+        body = _build_request_body(bssid)
+        resp = requests.post(
+            "https://gs-loc.apple.com/clls/wloc",
+            headers=headers,
+            data=body,
+            timeout=10,
+            verify=verify_ssl,
+        )
+        resp.raise_for_status()
+        lat, lon = _parse_response(resp.content)
+        result["latitude"]  = lat
+        result["longitude"] = lon
+
+    except requests.exceptions.RequestException as exc:
+        result["error"] = f"HTTP error: {exc}"
+    except ValueError as exc:
+        result["error"] = str(exc)
+    except Exception as exc:
+        result["error"] = f"Unexpected error: {exc}"
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Tines Run Script entry point
+# `input` is injected by Tines; `output` is read back by Tines.
+# ---------------------------------------------------------------------------
+
+bssid = input.get("bssid", "").strip()  # noqa: F821  (Tines injects `input`)
+
+if not bssid:
+    output = {  # noqa: F821  (Tines reads `output`)
+        "bssid":     None,
+        "latitude":  None,
+        "longitude": None,
+        "error":     "No 'bssid' key found in input",
+    }
+else:
+    output = lookup_apple(bssid)  # noqa: F821
